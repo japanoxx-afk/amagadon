@@ -57,7 +57,7 @@ namespace Amagadon {
     }
     public static class Core {
         public const string Version = DisplayVersion;
-        public const string DisplayVersion = "0.3.77";
+        public const string DisplayVersion = "0.3.78";
         public static readonly string Home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AmagadonLauncher");
         public static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
         public static string Hash(string path) { using(var h=SHA256.Create()) using(var f=File.OpenRead(path)) return BitConverter.ToString(h.ComputeHash(f)).Replace("-", "").ToLowerInvariant(); }
@@ -142,7 +142,7 @@ namespace Amagadon {
             Controls.Add(new Label{Text="F2: 군사 전체 · .: 쉬는 일꾼 전체 · 드래그/부대 선택 최대 1,700기\r\n멀티플레이는 참가자 모두 같은 선택 확장 버전을 사용해주세요. 원본 EXE는 보존합니다.",Location=new Point(32,447),Size=new Size(694,46),Font=new Font("맑은 고딕",9)});
             game=Button("게임 실행",32,506,338,60); game.BackColor=Color.FromArgb(169,66,39); editor=Button("맵 에디터 실행",388,506,338,60);
             update=Button("업데이트",32,585,160,40); var notes=Button("패치노트",208,585,160,40); var restore=Button("원본 설정 복원",388,585,160,40); var logs=Button("로깅 리포트 ZIP",564,585,162,40);
-            autoReplay.Text="싱글플레이 리플레이 자동 기록 · 실험 (AI 동기화 검증 중)";autoReplay.SetBounds(32,636,694,34);Controls.Add(autoReplay);
+            autoReplay.Text="싱글플레이 리플레이 자동 기록 · 경기 설정 시작 방식 (실게임 검증 중)";autoReplay.SetBounds(32,636,694,34);Controls.Add(autoReplay);
             replay=Button("리플레이 재생",32,681,338,40);var replayFolder=Button("리플레이 저장 폴더",388,681,338,40);
             replay.Click+=async delegate {if(activeReplay!=null && activeReplay.IsPlayback) {activeReplay.RequestStop();return;}using(var dialog=new ReplayBrowser()) {if(dialog.ShowDialog(this)==DialogResult.OK) {resolution.SelectedIndex=1;compat.Checked=true;await Launch("Armageddon.exe",dialog.SelectedReplay);}}};
             replayFolder.Click+=delegate {Directory.CreateDirectory(ReplayFiles.Home);Process.Start("explorer.exe",ReplayFiles.Home);};

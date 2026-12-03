@@ -19,12 +19,21 @@ namespace Amagadon {
     public static class ReplayFiles {
         public static string Home { get { return Path.Combine(Core.Home,"Replays"); } }
         public const long MaxCommands=512L*1024*1024, MaxSave=64L*1024*1024;
+        public const int CurrentFormat=4;
+        // 1: input only, 2: + both RNG streams, 3: + resolved packets/selection,
+        // 4: starts from the recorded match setup instead of a saved game.
+        public static bool Supported(int format) {return format>=1 && format<=CurrentFormat;}
+        public static string StartName(int format) {return format>=4?ReplaySetup.FileName:"start.sav";}
+        static string[] Names(ReplayInfo info) {
+            string start=StartName(info.Format);
+            return info.ControlsVersion==0?new[]{"manifest.json",start,"commands.bin"}:new[]{"manifest.json",start,"commands.bin","selection.bin"};
+        }
         public static ReplayInfo Inspect(string file) {
             using(var zip=ZipFile.OpenRead(file)) {
                 var entry=zip.GetEntry("manifest.json");if(entry==null || entry.Length>65536)throw new IOException("리플레이 목록 정보가 올바르지 않습니다.");
                 using(var reader=new StreamReader(entry.Open())) {
                     var info=Core.Json.Deserialize<ReplayInfo>(reader.ReadToEnd());
-                    if(info==null || (info.ControlsVersion!=0 && info.ControlsVersion!=SelectionRuntime.Protocol) || (info.Format!=1 && info.Format!=2 && info.Format!=3) || !info.Complete || info.Frames<1)throw new IOException("완료되지 않은 리플레이입니다.");return info;
+                    if(info==null || (info.ControlsVersion!=0 && info.ControlsVersion!=SelectionRuntime.Protocol) || !Supported(info.Format) || !info.Complete || info.Frames<1)throw new IOException("완료되지 않은 리플레이입니다.");return info;
                 }
             }
         }
@@ -33,12 +42,12 @@ namespace Amagadon {
             while((n=input.Read(buffer,0,buffer.Length))>0) { total+=n;if(total>limit)throw new IOException("리플레이 파일 크기 제한을 초과했습니다.");output.Write(buffer,0,n); }
         }
         public static void Pack(string directory,string destination,ReplayInfo info) {
-            info.SaveHash=Core.Hash(Path.Combine(directory,"start.sav"));info.CommandsHash=Core.Hash(Path.Combine(directory,"commands.bin"));
+            info.SaveHash=Core.Hash(Path.Combine(directory,StartName(info.Format)));info.CommandsHash=Core.Hash(Path.Combine(directory,"commands.bin"));
             if(info.ControlsVersion==SelectionRuntime.Protocol) {SelectionRuntime.ValidateState(File.ReadAllBytes(Path.Combine(directory,"selection.bin")));info.SelectionHash=Core.Hash(Path.Combine(directory,"selection.bin"));}
             File.WriteAllText(Path.Combine(directory,"manifest.json"),Core.Json.Serialize(info),Encoding.UTF8);
             string temporary=destination+".partial";
             using(var stream=new FileStream(temporary,FileMode.CreateNew)) using(var zip=new ZipArchive(stream,ZipArchiveMode.Create)) {
-                foreach(string name in (info.ControlsVersion==0?new[]{"manifest.json","start.sav","commands.bin"}:new[]{"manifest.json","start.sav","commands.bin","selection.bin"})) using(var output=zip.CreateEntry(name,CompressionLevel.Optimal).Open()) using(var input=File.OpenRead(Path.Combine(directory,name)))input.CopyTo(output);
+                foreach(string name in Names(info)) using(var output=zip.CreateEntry(name,CompressionLevel.Optimal).Open()) using(var input=File.OpenRead(Path.Combine(directory,name)))input.CopyTo(output);
             }
             File.Move(temporary,destination);
         }
@@ -48,24 +57,27 @@ namespace Amagadon {
                 var manifest=zip.GetEntry("manifest.json");if(manifest==null || manifest.Length>16384)throw new IOException("리플레이 목록 정보가 올바르지 않습니다.");
                 ReplayInfo headerInfo;using(var text=new StreamReader(manifest.Open()))headerInfo=Core.Json.Deserialize<ReplayInfo>(text.ReadToEnd());
                 if(headerInfo==null || (headerInfo.ControlsVersion!=0 && headerInfo.ControlsVersion!=SelectionRuntime.Protocol))throw new IOException("지원하지 않는 선택 명령 버전입니다.");
-                string[] names=headerInfo.ControlsVersion==0?new[]{"manifest.json","start.sav","commands.bin"}:new[]{"manifest.json","start.sav","commands.bin","selection.bin"};
+                if(!Supported(headerInfo.Format))throw new IOException("지원하지 않는 리플레이 형식입니다. 런처를 최신 버전으로 업데이트해주세요.");
+                string[] names=Names(headerInfo);string startName=StartName(headerInfo.Format);
                 if(zip.Entries.Count!=names.Length || names.Any(n=>zip.Entries.Count(e=>e.FullName==n)!=1))throw new IOException("지원하지 않는 리플레이 구성입니다.");
                 foreach(string name in names) {
-                    var entry=zip.GetEntry(name);long limit=name=="selection.bin"?SelectionRuntime.StateSize:(name=="manifest.json"?16384:(name=="start.sav"?MaxSave:MaxCommands));
+                    var entry=zip.GetEntry(name);long limit=name=="selection.bin"?SelectionRuntime.StateSize:(name=="manifest.json"?16384:(name==ReplaySetup.FileName?ReplaySetup.MaxLength:(name==startName?MaxSave:MaxCommands)));
                     if(entry.Length>limit)throw new IOException("리플레이 파일 크기 제한을 초과했습니다.");
                     using(var input=entry.Open()) using(var output=new FileStream(Path.Combine(directory,name),FileMode.CreateNew))CopyBounded(input,output,limit);
                 }
             }
             var info=Core.Json.Deserialize<ReplayInfo>(File.ReadAllText(Path.Combine(directory,"manifest.json")));
-            if(info==null || (info.ControlsVersion!=0 && info.ControlsVersion!=SelectionRuntime.Protocol) || (info.Format!=1 && info.Format!=2 && info.Format!=3) || !info.Complete || info.Frames<1 || info.Frames>1000000)throw new IOException("완료되지 않았거나 지원하지 않는 리플레이입니다.");
-            if(Core.Hash(Path.Combine(directory,"start.sav"))!=info.SaveHash || Core.Hash(Path.Combine(directory,"commands.bin"))!=info.CommandsHash)throw new IOException("리플레이 파일 검증에 실패했습니다.");
+            if(info==null || (info.ControlsVersion!=0 && info.ControlsVersion!=SelectionRuntime.Protocol) || !Supported(info.Format) || !info.Complete || info.Frames<1 || info.Frames>1000000)throw new IOException("완료되지 않았거나 지원하지 않는 리플레이입니다.");
+            string start=StartName(info.Format);
+            if(!File.Exists(Path.Combine(directory,start)) || Core.Hash(Path.Combine(directory,start))!=info.SaveHash || Core.Hash(Path.Combine(directory,"commands.bin"))!=info.CommandsHash)throw new IOException("리플레이 파일 검증에 실패했습니다.");
             if(info.ControlsVersion==SelectionRuntime.Protocol) {
                 string selection=Path.Combine(directory,"selection.bin");
                 if(Core.Hash(selection)!=info.SelectionHash)throw new IOException("리플레이 선택 상태 해시가 다릅니다.");
                 SelectionRuntime.ValidateState(File.ReadAllBytes(selection));
             }
             byte[] header=new byte[518];
-            using(var save=File.OpenRead(Path.Combine(directory,"start.sav"))) {
+            if(info.Format>=4)ReplaySetup.Parse(File.ReadAllBytes(Path.Combine(directory,start)));
+            else using(var save=File.OpenRead(Path.Combine(directory,"start.sav"))) {
                 if(save.Read(header,0,header.Length)!=header.Length || Array.IndexOf(header,(byte)0,0,256)<0 || BitConverter.ToUInt32(header,514)>1700)
                     throw new IOException("리플레이 시작 저장본의 헤더가 올바르지 않습니다.");
             }
@@ -102,7 +114,7 @@ namespace Amagadon {
         public ReplayEvent Next() {
             if(reader.BaseStream.Position==reader.BaseStream.Length)return null;
             var e=new ReplayEvent {Kind=reader.ReadInt32(),Clock=reader.ReadUInt32(),Digest=reader.ReadUInt32()};
-            int length=reader.ReadInt32();int expected=e.Kind==1?2072:(e.Kind==2?64:(e.Kind==3?(format==3?1604:1408):(e.Kind==0?0:-1)));
+            int length=reader.ReadInt32();int expected=e.Kind==1?2072:(e.Kind==2?64:(e.Kind==3?(format>=3?1604:1408):(e.Kind==0?0:-1)));
             if(e.Kind!=0 && format==0)format=length==expected?1:(length==expected+8?2:-1);
             if(expected<0 || length!=(expected+(e.Kind!=0 && format>=2?8:0)))throw new IOException("잘못된 리플레이 명령 길이입니다.");
             e.Data=reader.ReadBytes(length);if(e.Data.Length!=length)throw new IOException("리플레이 기록이 중간에 잘렸습니다.");if(e.Kind!=0 && format>=2 && BitConverter.ToUInt32(e.Data,expected)>250)throw new IOException("리플레이 엔진 난수 범위 오류");return e;
@@ -151,6 +163,8 @@ namespace Amagadon {
         IntPtr handle,requestEvent,ackEvent; bool preciseTimer; uint request; int frames;
         bool playback,finished,disposed;int selectionAddress;uint processId;int replaySpeed=1,baseReplayInterval=-1;bool replayHudHidden,replayIToggled;byte[] observerCamera;bool closeKeySeen;uint lastClock;bool replayMenu,escapeHeld,enterHeld,leftHeld,overlayDirty=true;ObserverWheel wheel;
         volatile bool stopRequested;
+        // Format 4: start from the recorded match setup (see ReplaySetup/ReplayStart).
+        bool modern;ReplaySetup setup,pendingSetup;uint recordClock;bool recordClockSeen;
         public bool IsPlayback {get {return playback;}}
         public void RequestStop() {if(playback)stopRequested=true;}
         public Action<string> Progress;
@@ -233,7 +247,7 @@ namespace Amagadon {
                     else if(Core.Hash(executable)!=NativePatch.Replay034Hash && Core.Hash(executable)!=NativePatch.Replay033FinalHash && Core.Hash(executable)!=NativePatch.LegacyOutputHash && Core.Hash(executable)!=NativePatch.Replay032Hash && Core.Hash(executable)!=NativePatch.Replay033Hash && Core.Hash(executable)!=NativePatch.Load(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"compat","hd-preview.json")).OutputHash)throw new IOException("지원하지 않는 리플레이 실행 파일입니다.");
                     if(!fixture)selectionAddress=NetworkGuard.Apply(handle,executable,!playback || info.ControlsVersion==SelectionRuntime.Protocol);
                     if(eventsEnabled && Core.Hash(executable)!=NativePatch.LegacyOutputHash)SetupEvents();
-                    if(!fixture && (!playback || info.Format==3 || CaptureDiagnostic!=null)) {
+                    if(!fixture && (!playback || info.Format>=3 || CaptureDiagnostic!=null)) {
                         int replayBarrier=0x45448c;
                         byte[] existingBarrier=Read(replayBarrier,5);
                         if(selectionAddress!=0 && existingBarrier[0]==0xe9 && unchecked(replayBarrier+5+BitConverter.ToInt32(existingBarrier,1))==selectionAddress+SelectionRuntime.TraceBarrierOffset)
@@ -242,11 +256,20 @@ namespace Amagadon {
                         byte[] barrier=Convert.FromBase64String("nGCDPQCgMwIAdByDPRSgMwIAdBODPdQ+UQABdAq4AwAAAOjZwP//YZ24YCICAOletRH+");
                         if(Read(0x2338f00,barrier.Length).Any(value=>value!=0))throw new IOException("리플레이 명령 코드 공간이 사용 중입니다.");
                         if(CaptureDiagnostic!=null) {int immediate=Array.IndexOf(barrier,(byte)0xb8);barrier[immediate+1]=5;}
-                        Write(0x2338f00,barrier);if(CaptureDiagnostic==null || info.Format==3)Write(0x454429,NetworkGuard.Hex("381dc83e5100"));
+                        Write(0x2338f00,barrier);if(CaptureDiagnostic==null || info.Format>=3)Write(0x454429,NetworkGuard.Hex("381dc83e5100"));
                         byte[] branch=new byte[5];branch[0]=0xe9;Buffer.BlockCopy(BitConverter.GetBytes(unchecked(0x2338f00-replayBarrier-5)),0,branch,1,4);Write(replayBarrier,branch);
                         Core.Log("Replay format 3: capture final native packets and decoded command flags after input processing");
                     }
-                    if(playback && !fixture) {
+                    modern=!fixture && CaptureDiagnostic==null && (playback?info.Format>=4:Core.Hash(executable)==NativePatch.Load(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"compat","hd-preview.json")).OutputHash);
+                    if(modern) {
+                        // A recording falls back to the shipped saved-game start when the
+                        // sites are not the expected bytes (nothing has been written yet).
+                        string refusal=VerifyStart();
+                        if(refusal==null)InstallStart();
+                        else if(playback)throw new IOException(refusal);
+                        else {modern=false;Core.Log("Replay format 4 unavailable, recording with the saved-game start: "+refusal);}
+                    }
+                    if(playback && !fixture && !modern) {
                         if(BitConverter.ToString(Read(0x454436,5))!="E8-95-3D-FB-FF")throw new IOException("지원하지 않는 리플레이 명령 생성 코드입니다.");
                         if(BitConverter.ToString(Read(0x44b5f7,5))!="E8-34-98-04-00")throw new IOException("지원하지 않는 저장본 로더입니다.");
                         byte[] loader=Convert.FromBase64String(SnapshotLoadCode);
@@ -254,7 +277,7 @@ namespace Amagadon {
                         Write(SnapshotLoadAddress,loader);Write(0x44b5f7,Convert.FromBase64String(SnapshotLoadCall));
                         byte[] code=Convert.FromBase64String(PostInputCode);
                         if(Read(PostInputAddress,code.Length).Any(value=>value!=0))throw new IOException("리플레이 호환 코드 공간이 사용 중입니다.");
-                        if(info.Format!=3) {Write(PostInputAddress,code);Write(0x454436,Convert.FromBase64String(PostInputCall));}
+                        if(info.Format<3) {Write(PostInputAddress,code);Write(0x454436,Convert.FromBase64String(PostInputCall));}
                         if(!FlushInstructionCache(handle,IntPtr.Zero,UIntPtr.Zero))throw new IOException("리플레이 호환 코드 반영 실패");
                     }
                     SetSavePath(relative+"\\start.sav");Number(Box,playback?2U:1U);
@@ -306,9 +329,72 @@ namespace Amagadon {
                 if(playback && work!=null && Directory.Exists(work))Directory.Delete(work,true);
             }
         }
+        // Replace the shipped frame hook (save + reload start) with the setup
+        // start, and observe the two seed calls of the original initializer.
+        // Exact bytes are verified first; a different build is refused.
+        string VerifyStart() {
+            byte[] code=NetworkGuard.Hex(ReplayStart.Code);
+            if(Read(ReplayStart.Address,code.Length+16).Any(value=>value!=0) || Read(ReplayStart.Armed,16).Any(value=>value!=0))return "리플레이 시작 코드 공간이 사용 중입니다.";
+            foreach(var site in ReplayStart.Sites) {
+                int address=Convert.ToInt32(site[0],16);
+                if(!Read(address,site[1].Length/2).SequenceEqual(NetworkGuard.Hex(site[1])))return "지원하지 않는 리플레이 시작 코드입니다: 0x"+site[0];
+            }
+            return null;
+        }
+        void InstallStart() {
+            byte[] code=NetworkGuard.Hex(ReplayStart.Code);
+            Write(ReplayStart.Address,code);
+            foreach(var site in ReplayStart.Sites)Write(Convert.ToInt32(site[0],16),NetworkGuard.Hex(site[2]));
+            if(!FlushInstructionCache(handle,IntPtr.Zero,UIntPtr.Zero))throw new IOException("리플레이 시작 코드 반영 실패");
+            Core.Log("Replay format 4: match setup start installed (no save/reload)");
+        }
+        ReplaySetup CaptureSetup() {
+            var captured=new ReplaySetup {Data=new byte[ReplaySetup.Ranges.Length][]};
+            for(int i=0;i<ReplaySetup.Ranges.Length;i++)captured.Data[i]=Read(ReplaySetup.Ranges[i][0],ReplaySetup.Ranges[i][1]);
+            captured.CrtState=U32((int)U32(Box+28));
+            return captured;
+        }
+        void ApplySetup(ReplaySetup value) {
+            for(int i=0;i<ReplaySetup.Ranges.Length;i++)Write(ReplaySetup.Ranges[i][0],value.Data[i]);
+            Number(0x513ed4,0);
+            Number((int)U32(Box+28),value.CrtState);
+            Number(ReplayStart.EngineSeed,value.EngineSeed);Number(ReplayStart.CrtSeed,value.CrtSeed);Number(ReplayStart.SeedFlags,value.SeedFlags);
+        }
+        void BeginSetupRecording() {
+            if(pendingSetup==null)throw new IOException("경기 시작 설정을 기록하지 못했습니다.");
+            if(writer!=null)FinishRecording();frames=0;reportedScreen=false;recordClockSeen=false;
+            setup=pendingSetup;pendingSetup=null;
+            setup.SeedFlags=U32(ReplayStart.SeedFlags)&3;setup.EngineSeed=U32(ReplayStart.EngineSeed);setup.CrtSeed=U32(ReplayStart.CrtSeed);
+            setup.Validate();
+            LogMatchState("setup-start");
+            recordDirectory=Path.Combine(work,"match-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(recordDirectory);
+            File.WriteAllBytes(Path.Combine(recordDirectory,ReplaySetup.FileName),setup.Serialize());
+            if(selectionAddress!=0)File.WriteAllBytes(Path.Combine(recordDirectory,"selection.bin"),SelectionRuntime.CaptureState(handle,selectionAddress));
+            info=new ReplayInfo {Format=ReplayFiles.CurrentFormat,ControlsVersion=selectionAddress==0?0:SelectionRuntime.Protocol,ExecutableHash=Core.Hash(executable),DataHash=Core.Hash(Path.Combine(game,"Armageddon.MFP")),IndexHash=Core.Hash(Path.Combine(game,"Armageddon.HED")),CreatedUtc=DateTime.UtcNow.ToString("o")};
+            info.MapName=setup.MapName;string map=ReplayFiles.MapPath(game,info.MapName);if(map!=null && File.Exists(map))info.MapHash=Core.Hash(map);
+            Directory.CreateDirectory(ReplayFiles.Home);
+            recordDestination=Path.Combine(ReplayFiles.Home,DateTime.Now.ToString("yyyyMMdd-HHmmss")+"-"+Guid.NewGuid().ToString("N").Substring(0,8)+".agr");
+            writer=new BinaryWriter(new FileStream(Path.Combine(recordDirectory,"commands.bin"),FileMode.CreateNew,FileAccess.Write,FileShare.Read));writer.Write(Encoding.ASCII.GetBytes("AGRPL001"));
+            Core.Log("Replay setup recorded map="+(info.MapName??"(campaign)")+" campaign="+setup.IsCampaign+" engineSeed="+((setup.SeedFlags&1)!=0?setup.EngineSeed.ToString():"none")+" crtSeed="+((setup.SeedFlags&2)!=0?setup.CrtSeed.ToString():"none"));
+        }
         void Handle(int kind) {
+            if(modern && kind>=12 && kind<=14) {
+                if(kind==12) {
+                    if(!playback)throw new IOException("기록 중에는 시작 설정을 적용하지 않습니다.");
+                    setup=ReplaySetup.Parse(File.ReadAllBytes(Path.Combine(work,ReplaySetup.FileName)));
+                    ApplySetup(setup);LogMatchState("setup-applied");
+                    Core.Log("Replay setup applied map="+(setup.MapName??"(campaign)")+" seeds="+setup.SeedFlags);
+                    if(Progress!=null)Progress("리플레이 경기 불러오는 중…");
+                } else if(kind==13) {
+                    // Before the original loader runs. Only seeds passed during
+                    // this match setup may be stored with it.
+                    if(!playback) {if(writer!=null)FinishRecording();Number(ReplayStart.SeedFlags,0);pendingSetup=CaptureSetup();}
+                } else if(!playback)BeginSetupRecording();
+                else LogMatchState("setup-loaded");
+                return;
+            }
             if(kind==5 && CaptureDiagnostic!=null) {
-                if(info.Format==3) {Handle(3);if(finished)return;}
+                if(info.Format>=3) {Handle(3);if(finished)return;}
                 int originalFormat=info.Format;byte[] finalPacket;
                 try {info.Format=3;finalPacket=Capture(3);}finally {info.Format=originalFormat;}
                 scenarioWriter.Write(3);scenarioWriter.Write(U32(0x503c6c));scenarioWriter.Write(0U);scenarioWriter.Write(finalPacket.Length);scenarioWriter.Write(finalPacket);scenarioWriter.Flush();return;
@@ -342,7 +428,7 @@ namespace Amagadon {
             }
             if(kind==1 && !reportedScreen) {
                 LogMatchState("first-frame-after-reload");
-                if(playback) {RestoreSnapshotReferences();if(info.ControlsVersion==SelectionRuntime.Protocol)SelectionRuntime.RestoreState(handle,selectionAddress,File.ReadAllBytes(Path.Combine(work,"selection.bin")));}
+                if(playback) {if(info.Format<4)RestoreSnapshotReferences();if(info.ControlsVersion==SelectionRuntime.Protocol)SelectionRuntime.RestoreState(handle,selectionAddress,File.ReadAllBytes(Path.Combine(work,"selection.bin")));}
                 if(fixture) {reportedScreen=true;} else {
                 int width=(int)U32(0x4f75ec),height=(int)U32(0x4f75f0);
                 Core.Log("Game speed index="+Read(0x4d4c64,1)[0]+" native delay="+U32(0x503c70)+"ms sync="+(requestEvent!=IntPtr.Zero?"kernel events":"legacy polling"));
@@ -369,6 +455,17 @@ namespace Amagadon {
             } else {
                 if(writer==null)throw new IOException("리플레이 기록이 시작되지 않았습니다.");
                 if(writer.BaseStream.Length>ReplayFiles.MaxCommands-8192 || frames>=1000000)throw new IOException("자동 기록 용량 한도에 도달했습니다.");
+                if(kind==1 && modern) {
+                    uint clock=U32(0x503c6c);
+                    // 0x429260 wraps the clock at 60000 ticks; that is not a load.
+                    bool wrapped=recordClock>=60000-41 && clock<=400;
+                    if(recordClockSeen && !wrapped && (clock<recordClock || clock>recordClock+40)) {
+                        Core.Log("Replay recording stopped: game clock jumped "+recordClock+" -> "+clock+" (saved game loaded during the match)");
+                        FinishRecording();Number(Box+20,0);Number(ReplayStart.Armed,0);
+                        Result="경기 중 저장본을 불러와 이전까지의 기록만 저장했습니다.";return;
+                    }
+                    recordClock=clock;recordClockSeen=true;
+                }
                 if(kind==1)frames++;
                 WriteEvent(kind,U32(0x503c6c),kind==1 && (frames==1 || frames%60==0)?Digest():0,Capture(kind));
                 // Flush a complete event at every barrier; a game crash cannot
@@ -494,7 +591,7 @@ namespace Amagadon {
         byte[] CaptureRaw(int kind) {
             if(kind==2)return Read(0x504d70,64);
             if(kind==3) {
-                byte[] packet=Read(0x52f210,1408);if(info.Format!=3)return packet;
+                byte[] packet=Read(0x52f210,1408);if(info.Format<3)return packet;
                 using(var output=new MemoryStream()) {output.Write(packet,0,packet.Length);foreach(var range in CommandRanges){byte[] flags=Read(range[0],range[1]);output.Write(flags,0,flags.Length);}return output.ToArray();}
             }
             byte[] result=new byte[2072];Buffer.BlockCopy(Read((int)U32(Box+24)+0x1010,KeyboardSize),0,result,0,KeyboardSize);
@@ -502,15 +599,15 @@ namespace Amagadon {
         }
         static readonly int[][] CommandRanges={new[]{0x4f9e40,20},new[]{0x51bc28,32},new[]{0x51bc50,36},new[]{0x51bcf4,36},new[]{0x51bd48,72}};
         void Apply(int kind,byte[] data) {
-            int size=kind==1?2072:(kind==2?64:(info.Format==3?1604:1408));
+            int size=kind==1?2072:(kind==2?64:(info.Format>=3?1604:1408));
             if(data.Length==size+8) {uint index=BitConverter.ToUInt32(data,size);if(index>250)throw new IOException("엔진 난수 상태가 올바르지 않습니다.");Write(0x581158,new[]{(byte)index});Write((int)U32(Box+28),data.Skip(size+4).Take(4).ToArray());data=data.Take(size).ToArray();}
             if(kind==2)Write(0x504d70,data);
             else if(kind==3) {
-                if(playback && !fixture && info.Format!=3) {int player=Read(0x4e7270,1)[0];if(player>=10)throw new IOException("리플레이 플레이어 범위 오류");var packet=reader.PreviousFinalPacket()??data.Skip(0x300+player*64).Take(64).ToArray();Write(Box+0x200,packet);}
+                if(playback && !fixture && info.Format<3) {int player=Read(0x4e7270,1)[0];if(player>=10)throw new IOException("리플레이 플레이어 범위 오류");var packet=reader.PreviousFinalPacket()??data.Skip(0x300+player*64).Take(64).ToArray();Write(Box+0x200,packet);}
                 Write(0x52f210,data.Take(1408).ToArray());
-                if(info.Format==3) {int offset=1408;foreach(var range in CommandRanges){Write(range[0],data.Skip(offset).Take(range[1]).ToArray());offset+=range[1];}if(playback && !fixture && observerCamera!=null)Write(0x5812e8,observerCamera);}
+                if(info.Format>=3) {int offset=1408;foreach(var range in CommandRanges){Write(range[0],data.Skip(offset).Take(range[1]).ToArray());offset+=range[1];}if(playback && !fixture && observerCamera!=null)Write(0x5812e8,observerCamera);}
             }
-            else {Write((int)U32(Box+24)+0x1010,data.Take(KeyboardSize).ToArray());Write((int)U32(Box+28),data.Skip(KeyboardSize).Take(4).ToArray());if(playback && !fixture && info.Format==3) {
+            else {Write((int)U32(Box+24)+0x1010,data.Take(KeyboardSize).ToArray());Write((int)U32(Box+28),data.Skip(KeyboardSize).Take(4).ToArray());if(playback && !fixture && info.Format>=3) {
                     if(observerCamera==null)observerCamera=data.Skip(KeyboardSize+4).Take(8).ToArray();
                     else {MoveObserverCamera();observerCamera=Read(0x5812e8,8);}
                 }
